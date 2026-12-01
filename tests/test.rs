@@ -835,6 +835,55 @@ fn test_xlsb_float_values() {
 }
 
 #[test]
+fn test_xlsb_number_formats() {
+    // Test that the number formats of xlsb cells are read by worksheet_style()
+    // and match the xlsx file saved by Excel from the same workbook, including
+    // currency, accounting, date and text formats and an empty cell that only
+    // has a format. See issue #781.
+    let mut xlsb: Xlsb<_> = wb("number_formats.xlsb");
+    let mut xlsx: Xlsx<_> = wb("number_formats.xlsx");
+    let xlsb_styles = xlsb.worksheet_style("Sheet1").unwrap();
+    let xlsx_styles = xlsx.worksheet_style("Sheet1").unwrap();
+
+    let number_format = |style: Option<&calamine::Style>| {
+        style
+            .and_then(|style| style.number_format.as_ref())
+            .map(|format| (format.format_code.clone(), format.format_id))
+    };
+
+    assert_eq!(xlsb_styles.start(), xlsx_styles.start());
+    assert_eq!(xlsb_styles.end(), xlsx_styles.end());
+    for (row, col, style) in xlsx_styles.cells() {
+        assert_eq!(
+            number_format(xlsb_styles.get((row, col))),
+            number_format(Some(style)),
+            "number format of cell ({row}, {col})"
+        );
+    }
+
+    // The format codes as Excel stores them, with their ids.
+    let format = |pos| number_format(xlsb_styles.get(pos));
+    assert_eq!(format((6, 1)), Some((r"\£#,##0.00".to_string(), Some(164)))); // B7
+    assert_eq!(
+        format((7, 1)), // B8, built-in id 8 with a format code in the file.
+        Some((
+            r##""$"#,##0.00_);[Red]\("$"#,##0.00\)"##.to_string(),
+            Some(8)
+        ))
+    );
+    assert_eq!(
+        format((9, 1)), // B10, an accounting format.
+        Some((
+            r#"_-\£* #,##0.00_-;\-\£* #,##0.00_-;_-\£* "-"??_-;_-@_-"#.to_string(),
+            Some(166)
+        ))
+    );
+    assert_eq!(format((13, 1)), Some(("h:mm:ss".to_string(), Some(21)))); // B14
+    assert_eq!(format((16, 1)), Some(("@".to_string(), Some(49)))); // B17
+    assert_eq!(format((1, 2)), format((6, 1))); // C2, an empty cell with a format.
+}
+
+#[test]
 fn test_xls_formula() {
     // Test that worksheet formulas are read from every sheet of an xls file,
     // along with the VBA project references and module names.
