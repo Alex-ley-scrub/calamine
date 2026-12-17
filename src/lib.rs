@@ -471,7 +471,7 @@ where
     /// Returns a [`StyleRange`] holding the styles of all cells in the
     /// worksheet that have an explicit (non-default) format. Style reading is
     /// currently supported for XLSX files, and for the number formats of XLSB
-    /// files. The other file formats currently return an empty range.
+    /// and XLS files. The other file formats currently return an empty range.
     fn worksheet_style(&mut self, _name: &str) -> Result<StyleRange, Self::Error> {
         Ok(StyleRange::empty())
     }
