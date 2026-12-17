@@ -4552,6 +4552,16 @@ fn test_xlsx_pivot_table_cache_match() {
 }
 
 #[test]
+fn test_xlsx_pivot_cache_definition_xml_error() {
+    // Test that an XML error in a pivot cache definition is returned instead
+    // of causing a panic.
+    let mut wb: Xlsx<_> = wb("pivot_cache_definition_xml_error.xlsx");
+    let pivot_tables = wb.pivot_tables().unwrap();
+    let result = wb.pivot_table_data(&pivot_tables, "Sheet1", "PivotTable1");
+    assert!(matches!(result, Err(calamine::XlsxError::Xml(_))));
+}
+
+#[test]
 fn test_xls_vba_optional_records() {
     // Test that a VBA project with missing optional records is parsed.
     // See issue #581.
@@ -5450,6 +5460,31 @@ fn test_xlsx_all_styles() {
             false,
         ))
     );
+}
+
+#[test]
+fn test_xlsx_builtin_currency_formats() {
+    // Test that the built-in currency formats 5 to 8 return their format codes
+    // when the file doesn't define them, as XlsxWriter and openpyxl write them.
+    let mut xlsx: Xlsx<_> = wb("builtin_currency_formats.xlsx");
+    let styles = xlsx.worksheet_style("Sheet1").unwrap();
+
+    let expected = [
+        (0, 5, "\"$\"#,##0_);\\(\"$\"#,##0\\)"),
+        (1, 6, "\"$\"#,##0_);[Red]\\(\"$\"#,##0\\)"),
+        (2, 7, "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)"),
+        (3, 8, "\"$\"#,##0.00_);[Red]\\(\"$\"#,##0.00\\)"),
+    ];
+    for (row, id, code) in expected {
+        let format = styles
+            .get((row, 0))
+            .unwrap()
+            .number_format
+            .as_ref()
+            .unwrap();
+        assert_eq!(format.format_id, Some(id));
+        assert_eq!(format.format_code, code);
+    }
 }
 
 #[test]
