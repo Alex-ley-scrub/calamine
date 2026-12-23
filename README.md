@@ -438,9 +438,10 @@ The main unsupported items are:
 
 - no support for writing excel files, this is a read-only library
 - limited support for reading cell formatting: XLSX cell styles (font, fill,
-  borders, alignment and number format) can be read with `worksheet_style()`,
-  but there is no formatting support for the other file formats, or for other
-  extra content such as excel parameters, encrypted components etc ...
+  borders, alignment and number format), and the number formats of XLSB and
+  XLS cells, can be read with `worksheet_style()`, but there is no formatting
+  support for ODS files, or for other extra content such as excel parameters,
+  encrypted components etc ...
 - no support for reading VB for opendocuments
 
 ## Credits

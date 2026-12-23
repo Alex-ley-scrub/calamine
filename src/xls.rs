@@ -12,8 +12,8 @@ use log::debug;
 
 use crate::cfb::{CfbError, XlsEncoding};
 use crate::formats::{
-    builtin_format_by_code, detect_custom_number_format, format_excel_f64, format_excel_i64,
-    CellFormat,
+    builtin_format_by_code, builtin_format_code_by_id, detect_custom_number_format,
+    format_excel_f64, format_excel_i64, CellFormat,
 };
 #[cfg(feature = "picture")]
 use crate::utils::read_usize;
@@ -24,8 +24,9 @@ use crate::utils::{
 };
 use crate::vba::VbaProject;
 use crate::{
-    oleps, sparse_len, Cell, CellErrorType, Data, Dimensions, HeaderRow, Metadata, Range, Reader,
-    Sheet, SheetType, SheetVisible, WorkbookProperties, MAX_CELLS,
+    oleps, sparse_len, Cell, CellErrorType, Data, Dimensions, HeaderRow, Metadata, NumberFormat,
+    Range, Reader, Sheet, SheetType, SheetVisible, Style, StyleRange, WorkbookProperties,
+    MAX_CELLS,
 };
 
 /// An enum for XLS specific errors.
@@ -235,6 +236,8 @@ struct SheetData {
     range: Range<Data>,
     formula: Range<String>,
     merge_cells: Vec<Dimensions>,
+    /// Offset of the sheet's BOF record in the workbook stream.
+    pos: usize,
 }
 
 /// A struct representing an old xls format file (CFB)
@@ -245,6 +248,10 @@ pub struct Xls<RS> {
     has_vba: bool,
     options: XlsOptions,
     formats: Vec<CellFormat>,
+    /// The number format id of each XF record, indexed by the cell `ixfe`.
+    xf_format_ids: Vec<u16>,
+    /// The format strings of the Format records, by number format id.
+    format_codes: BTreeMap<u16, String>,
     is_1904: bool,
     #[cfg(feature = "picture")]
     pictures: Option<Vec<(String, Vec<u8>)>>,
@@ -309,6 +316,8 @@ impl<RS: Read + Seek> Xls<RS> {
             options,
             is_1904: false,
             formats: Vec::new(),
+            xf_format_ids: Vec::new(),
+            format_codes: BTreeMap::new(),
             #[cfg(feature = "picture")]
             pictures: None,
         };
@@ -320,6 +329,80 @@ impl<RS: Read + Seek> Xls<RS> {
         debug!("xls parsed");
 
         Ok(xls)
+    }
+
+    /// Get the cell styles of a worksheet.
+    ///
+    /// Returns a [`StyleRange`] with the number format of each cell, in the
+    /// same form as [`Xlsx::worksheet_style()`](crate::Xlsx::worksheet_style).
+    /// Cells in the General format are the default. Only the number formats
+    /// are read from xls files: the fonts, fills, borders, alignment and
+    /// protection of the styles are `None`.
+    ///
+    /// The cell formats are read from the workbook stream when this is called,
+    /// so opening a file doesn't keep a format for every cell.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use calamine::{open_workbook, Reader, Xls};
+    ///
+    /// # let path = format!("{}/tests/number_formats.xls", env!("CARGO_MANIFEST_DIR"));
+    /// let mut workbook: Xls<_> = open_workbook(path).unwrap();
+    /// let styles = workbook.worksheet_style("Sheet1").unwrap();
+    ///
+    /// if let Some(number_format) = styles.get((1, 1)).and_then(|s| s.number_format.as_ref()) {
+    ///     println!("B2 format: {}", number_format.format_code);
+    /// }
+    /// ```
+    pub fn worksheet_style(&mut self, name: &str) -> Result<StyleRange, XlsError> {
+        let pos = self
+            .sheets
+            .get(name)
+            .map(|sheet| sheet.pos)
+            .ok_or_else(|| XlsError::WorksheetNotFound(name.into()))?;
+
+        // The compound file is reopened on demand, as for the document
+        // properties, since `Xls` only keeps the reader.
+        let mut cfb = CompoundFile::open(&mut self.reader).map_err(cfb_err)?;
+        let mut stream = Vec::new();
+        cfb.open_stream("Workbook")
+            .or_else(|_| cfb.open_stream("Book"))
+            .map_err(cfb_err)?
+            .read_to_end(&mut stream)
+            .map_err(cfb_err)?;
+        let sheet = stream
+            .get(pos..)
+            .ok_or(XlsError::EoStream("BoundSheet8:lbPlyPos"))?;
+
+        // Each number format is added to the palette once, however many XF
+        // records use it. Id 0 is the default, General.
+        let mut palette =
+            vec![Style::new()
+                .set_number_format(NumberFormat::new("General".into()).set_format_id(0))];
+        let mut palette_ids = BTreeMap::new();
+        let mut cells = Vec::new();
+        for (row, col, ixfe) in parse_cell_xf_ids(sheet)? {
+            let Some(&ifmt) = self.xf_format_ids.get(usize::from(ixfe)) else {
+                continue;
+            };
+            let code = match self.format_codes.get(&ifmt) {
+                Some(code) => code.as_str(),
+                None => builtin_format_code_by_id(u32::from(ifmt)).unwrap_or("General"),
+            };
+            if ifmt == 0 && code == "General" {
+                continue;
+            }
+            let id = *palette_ids.entry(ifmt).or_insert_with(|| {
+                palette.push(Style::new().set_number_format(
+                    NumberFormat::new(code.to_string()).set_format_id(u32::from(ifmt)),
+                ));
+                palette.len() - 1
+            });
+            cells.push((row, col, id));
+        }
+
+        Ok(StyleRange::from_style_ids(cells, palette))
     }
 
     /// Get the workbook document properties.
@@ -536,6 +619,10 @@ impl<RS: Read + Seek> Reader<RS> for Xls<RS> {
         &self.metadata
     }
 
+    fn worksheet_style(&mut self, name: &str) -> Result<StyleRange, XlsError> {
+        Xls::worksheet_style(self, name)
+    }
+
     fn worksheet_range(&mut self, name: &str) -> Result<Range<Data>, XlsError> {
         let sheet = self
             .sheets
@@ -631,8 +718,9 @@ impl<RS: Read + Seek> Xls<RS> {
                     }
                     // Format (MS-XLS 2.4.126)
                     0x041E => match parse_format(&mut r, &encoding, biff) {
-                        Ok((idx, format)) => {
-                            formats.insert(idx, format);
+                        Ok((idx, code)) => {
+                            formats.insert(idx, detect_custom_number_format(&code));
+                            self.format_codes.insert(idx, code);
                         }
                         Err(e) => log::warn!("{e}"),
                     },
@@ -685,6 +773,7 @@ impl<RS: Read + Seek> Xls<RS> {
                 })
                 .collect();
         }
+        self.xf_format_ids.clone_from(&xfs);
         self.formats = xfs
             .into_iter()
             .map(|fmt| match formats.get(&fmt) {
@@ -881,6 +970,7 @@ impl<RS: Read + Seek> Xls<RS> {
                     range,
                     formula,
                     merge_cells,
+                    pos,
                 },
             );
         }
@@ -1356,6 +1446,63 @@ fn parse_xf(r: &Record<'_>) -> Result<u16, XlsError> {
     Ok(read_u16(&r.data[2..]))
 }
 
+/// Read the position and XF index (`ixfe`) of each cell record of a sheet,
+/// for `worksheet_style()`. Every cell record is returned, including blank
+/// cells that only have a format.
+fn parse_cell_xf_ids(stream: &[u8]) -> Result<Vec<(u32, u32, u16)>, XlsError> {
+    let mut cells = Vec::new();
+    // Nested substreams (embedded charts) carry cell-like records; skip them.
+    // The first BOF belongs to the worksheet itself.
+    let mut seen_sheet_bof = false;
+    let mut substream_depth = 0usize;
+    for record in (RecordIter { stream }) {
+        let r = record?;
+        if substream_depth > 0 {
+            match r.typ {
+                0x0809 => substream_depth += 1,
+                0x000A => substream_depth -= 1,
+                _ => (),
+            }
+            continue;
+        }
+        match r.typ {
+            // BOF
+            0x0809 => {
+                if seen_sheet_bof {
+                    substream_depth += 1;
+                } else {
+                    seen_sheet_bof = true;
+                }
+            }
+            // Formula, Blank, Number, Label, BoolErr, Rk, RString and LabelSst
+            // start with the row, the column and the ixfe.
+            0x0006 | 0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x027E | 0x00D6 | 0x00FD => {
+                r.need_len(6, "cell")?;
+                let row = u32::from(read_u16(r.data));
+                let col = u32::from(read_u16(&r.data[2..]));
+                cells.push((row, col, read_u16(&r.data[4..])));
+            }
+            // MulRk and MulBlank start with the row and the first column,
+            // then have an ixfe (and an RK value in MulRk) for each column,
+            // and end with the last column.
+            0x00BD | 0x00BE => {
+                r.need_len(6, "cell")?;
+                let row = u32::from(read_u16(r.data));
+                let col_first = u32::from(read_u16(&r.data[2..]));
+                let size = if r.typ == 0x00BD { 6 } else { 2 };
+                let entries = r.data[4..r.data.len() - 2].chunks_exact(size);
+                for (col, entry) in (col_first..).zip(entries) {
+                    cells.push((row, col, read_u16(entry)));
+                }
+            }
+            // EOF
+            0x000A => break,
+            _ => (),
+        }
+    }
+    Ok(cells)
+}
+
 /// Decode Format [MS-XLS 2.4.126]
 ///
 /// See: <https://learn.microsoft.com/ru-ru/openspecs/office_file_formats/ms-xls/300280fd-e4fe-4675-a924-4d383af48d3b>
@@ -1363,7 +1510,7 @@ fn parse_format(
     r: &mut Record<'_>,
     encoding: &XlsEncoding,
     biff: Biff,
-) -> Result<(u16, CellFormat), XlsError> {
+) -> Result<(u16, String), XlsError> {
     if r.data.len() < 2 {
         return Err(XlsError::Len {
             typ: "format",
@@ -1386,7 +1533,7 @@ fn parse_format(
             parse_short_string(r, encoding, biff)?
         }
     };
-    Ok((ifmt, detect_custom_number_format(&s)))
+    Ok((ifmt, s))
 }
 
 /// Decode `XLUnicodeRichExtendedString` [MS-XLS 2.5.293].
